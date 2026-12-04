@@ -22,6 +22,7 @@ import {
   remarkWorkspaceLinks,
   reservedExampleAddress,
 } from "./agent-browser-links.js";
+import { ArtifactLinks, matchArtifactForPath } from "./artifact-links.js";
 import {
   buildKnowledgeSummary,
   collapseAdjacentDuplicateCitations,
@@ -383,6 +384,7 @@ const markdownComponents = {
   code: ({ node, className, children }) => {
     const { assets, projectId } = useContext(MarkdownAssets);
     const openInBrowser = useContext(AgentBrowserLinks);
+    const artifactLinks = useContext(ArtifactLinks);
     const insideLink = useContext(InsideLink);
     const raw = String(children).replace(/\n$/, "");
     const source = raw.replace(/^(?:[ \t]*\r?\n)+(?=[ \t]*\S)/, "");
@@ -405,6 +407,24 @@ const markdownComponents = {
         <AgentBrowserLink target={browserTarget} open={openInBrowser}>
           <code>{source}</code>
         </AgentBrowserLink>
+      );
+    const linkedArtifact =
+      artifactLinks && !insideLink && !hasFenceInfo && !source.includes("\n")
+        ? matchArtifactForPath(source, artifactLinks.artifacts)
+        : null;
+    if (linkedArtifact)
+      return (
+        <InsideLink.Provider value>
+          <button
+            type="button"
+            className="sop-inline-artifact-link"
+            title={`在产物栏预览 ${linkedArtifact.path || linkedArtifact.name}`}
+            onClick={() => artifactLinks.open?.(linkedArtifact)}
+          >
+            <FileText size={12} aria-hidden="true" />
+            <code>{source}</code>
+          </button>
+        </InsideLink.Provider>
       );
     if (!insideLink && !hasFenceInfo && !source.includes("\n") && /^file:\/\//i.test(source))
       return <code title="请在对话产物里打开已发布的文件">{source}</code>;
@@ -449,6 +469,7 @@ const markdownComponents = {
       onCitationClick,
     } = useContext(MarkdownAssets);
     const openInBrowser = useContext(AgentBrowserLinks);
+    const artifactLinks = useContext(ArtifactLinks);
     if (!href) return <span>{children}</span>;
     if (citationsEnabled && String(href || "").startsWith(knowledgeCitePrefix)) {
       const citeId = href.slice(knowledgeCitePrefix.length);
@@ -505,6 +526,25 @@ const markdownComponents = {
         </AgentBrowserLink>
       );
     if (reservedExampleAddress(href)) return <ExampleAddress>{children}</ExampleAddress>;
+    const linkedArtifact =
+      artifactLinks && !/^(https?:|mailto:)/i.test(String(href || ""))
+        ? matchArtifactForPath(href, artifactLinks.artifacts)
+        : null;
+    if (linkedArtifact)
+      return (
+        <InsideLink.Provider value>
+          <button
+            type="button"
+            className="sop-inline-artifact-link"
+            title={`在产物栏预览 ${linkedArtifact.path || linkedArtifact.name}`}
+            onClick={() => artifactLinks.open?.(linkedArtifact)}
+          >
+            <FileText size={12} aria-hidden="true" />
+            <span>{children}</span>
+          </button>
+        </InsideLink.Provider>
+      );
+    if (/^file:/i.test(href || "")) return <span>{children}</span>;
     if (/^file:/i.test(href || ""))
       return <span title="请在对话产物里打开已发布的文件">{children}</span>;
     return (
@@ -811,9 +851,8 @@ function looksBinary(content) {
   return (head.match(/\uFFFD/g) || []).length > head.length * 0.1;
 }
 export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
-  const [text, setText] = useState("");
-  const [error, setError] = useState("");
-  const [mode, setMode] = useState("preview");
+  const [loaded, setLoaded] = useState(null);
+  const [sourceView, setSourceView] = useState(false);
   const [highlightedCite, setHighlightedCite] = useState(null);
   const sourcesRef = useRef(null);
   const highlightTimer = useRef(null);
@@ -826,11 +865,21 @@ export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
       2000,
     );
   };
+  const { id, url, localDataUrl } = artifact || {};
+  const current =
+    loaded?.id === id &&
+    loaded?.url === url &&
+    loaded?.localDataUrl === localDataUrl
+      ? loaded
+      : null;
+  const error = current?.error;
+  const mode = sourceView && current ? "source" : "preview";
   const readable =
     !artifact?.mimeType ||
-    /^(text\/|application\/(json|javascript|xml))/.test(artifact.mimeType);
-  const oversized =
-    Boolean(artifact?.url) && (artifact?.size || 0) > PREVIEW_MAX_BYTES;
+    /^(text\/|application\/(json|javascript|xml)|image\/svg\+xml)/i.test(
+      artifact.mimeType,
+    );
+  const oversized = Boolean(url) && (artifact?.size || 0) > PREVIEW_MAX_BYTES;
   // An attached HTML file (e.g. a demo from the workspace) previews in the same
   // script-only sandbox as an html code block.
   const kind =
@@ -839,58 +888,63 @@ export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
       ? "html"
       : artifact?.kind;
   useEffect(() => {
-    let current = true;
-    setText("");
-    setError("");
-    setMode("preview");
+    let active = true;
+    setSourceView(false);
+    const finish = (text, error) => {
+      if (active) setLoaded({ id, url, localDataUrl, text, error });
+    };
     if (
       readable &&
-      artifact?.id?.startsWith("local-attachment-") &&
-      /^data:[^,]*;base64,/.test(artifact.localDataUrl || "")
+      id?.startsWith("local-attachment-") &&
+      /^data:[^,]*;base64,/.test(localDataUrl || "")
     ) {
       try {
-        const encoded = artifact.localDataUrl.slice(
-          artifact.localDataUrl.indexOf(",") + 1,
-        );
+        const encoded = localDataUrl.slice(localDataUrl.indexOf(",") + 1);
         const bytes = Uint8Array.from(atob(encoded), (character) =>
           character.charCodeAt(0),
         );
-        setText(new TextDecoder().decode(bytes));
+        finish(new TextDecoder().decode(bytes));
       } catch {
-        setError("文件读取失败");
+        finish("", "文件读取失败");
       }
-      return () => {
-        current = false;
-      };
-    }
-    if (artifact?.url && readable && !oversized)
-      fetch(artifact.url)
+    } else if (url && readable && !oversized) {
+      fetch(url)
         .then((r) => {
           if (!r.ok) throw Error("文件读取失败");
           return r.text();
         })
-        .then((value) => {
-          if (current) setText(value);
-        })
-        .catch((e) => {
-          if (current) setError(e.message);
-        });
+        .then((value) => finish(value))
+        .catch((e) => finish("", e.message));
+    } else {
+      // Inline artifacts already carry their body in the message.
+      finish("");
+    }
     return () => {
-      current = false;
+      active = false;
     };
-  }, [artifact?.id, artifact?.url, artifact?.localDataUrl, readable, oversized]);
+  }, [id, url, localDataUrl, readable, oversized]);
   if (!artifact) return null;
-  const source = artifact.url ? text : (artifact.content ?? text);
-  const binary = Boolean(artifact.url) && looksBinary(text);
+  const source =
+    (url ? current?.text : (artifact.content ?? current?.text)) ?? "";
+  const binary = Boolean(url) && looksBinary(current?.text || "");
   const hasSource =
     typeof source === "string" && source.length > 0 && !error && !binary;
   const isMarkdown =
     artifact.mimeType?.startsWith("text/markdown") ||
     ["markdown", "md"].includes(artifact.language?.toLowerCase()) ||
-    /\.mdx?$/i.test(artifact.name || "");
+    /\.(mdx?|markdown)$/i.test(artifact.name || "");
+  const isDelimited =
+    /\.(csv|tsv)$/i.test(artifact.name || "") ||
+    /^(text\/csv|text\/tab-separated-values)/i.test(artifact.mimeType || "");
+  const isJSON =
+    /\.json$/i.test(artifact.name || "") ||
+    /^application\/json/i.test(artifact.mimeType || "");
   const canPreview =
     hasSource &&
-    (["svg", "mermaid", "html", "slides", "ppt"].includes(kind) || isMarkdown);
+    (["svg", "mermaid", "html", "slides", "ppt"].includes(kind) ||
+      isMarkdown ||
+      isDelimited ||
+      isJSON);
   const filteredReads = useMemo(
     () =>
       filterKnowledgeReadsForAttempt(
@@ -934,7 +988,7 @@ export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
                 role="tab"
                 className={mode === "preview" ? "is-selected" : ""}
                 aria-selected={mode === "preview"}
-                onClick={() => setMode("preview")}
+                onClick={() => setSourceView(false)}
               >
                 预览
               </button>
@@ -943,7 +997,7 @@ export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
                 role="tab"
                 className={mode === "source" ? "is-selected" : ""}
                 aria-selected={mode === "source"}
-                onClick={() => setMode("source")}
+                onClick={() => setSourceView(true)}
               >
                 源码
               </button>
@@ -996,6 +1050,10 @@ export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
       <div className="artifact-preview-stage">
         {error ? (
           <p className="error">{error}</p>
+        ) : mode === "source" && canPreview ? (
+          <pre className="artifact-source" data-i18n-skip="">
+            <code>{source}</code>
+          </pre>
         ) : artifact.mimeType?.startsWith("image/") && artifact.url ? (
           <ZoomableImage
             className="artifact-image"
@@ -1005,12 +1063,14 @@ export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
           />
         ) : oversized ? (
           <p className="muted">文件较大，不在页面内预览，可通过右上角下载查看。</p>
+        ) : (url || localDataUrl) && readable && !current ? (
+          <p className="muted" role="status">
+            正在读取文件…
+          </p>
         ) : binary ? (
           <p className="muted">此类型文件可通过右上角下载查看。</p>
-        ) : mode === "source" && canPreview ? (
-          <pre className="artifact-source" data-i18n-skip="">
-            <code>{source}</code>
-          </pre>
+        ) : !hasSource && readable ? (
+          <p className="muted">文件为空</p>
         ) : artifact.kind === "svg" ? (
           <div
             className="svg-preview"
@@ -1056,10 +1116,111 @@ export function ArtifactPreview({ artifact, knowledgeReads = [], attempt }) {
               />
             ) : null}
           </>
+        ) : hasSource && isDelimited ? (
+          <DelimitedArtifact
+            source={source}
+            label={artifact.name}
+            separator={
+              /\.tsv$/i.test(artifact.name || "") ||
+              artifact.mimeType?.startsWith("text/tab-separated-values")
+                ? "\t"
+                : ","
+            }
+          />
+        ) : hasSource && isJSON ? (
+          <pre className="artifact-source" data-i18n-skip="">
+            <code>{formattedArtifactJSON(source)}</code>
+          </pre>
         ) : (
-          <pre className="artifact-source" data-i18n-skip={source ? "" : undefined}>{source || "正在加载…"}</pre>
+          <pre className="artifact-source" data-i18n-skip="">{source}</pre>
         )}
       </div>
     </article>
+  );
+}
+
+function formattedArtifactJSON(source) {
+  try {
+    return JSON.stringify(JSON.parse(source), null, 2);
+  } catch {
+    return source;
+  }
+}
+
+function DelimitedArtifact({ source, label, separator }) {
+  const rowLimit = 101;
+  const columnLimit = 30;
+  const rows = [];
+  let row = [],
+    field = "",
+    quoted = false,
+    truncated = false;
+  const pushField = () => {
+    if (row.length < columnLimit) row.push(field);
+    else truncated = true;
+    field = "";
+  };
+  let end = source.length;
+  while (end && (source[end - 1] === "\n" || source[end - 1] === "\r")) end--;
+  for (let i = source.charCodeAt(0) === 0xfeff ? 1 : 0; i < end; i++) {
+    const char = source[i];
+    if (char === '"') {
+      if (quoted && source[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else {
+        quoted = !quoted;
+      }
+    } else if (!quoted && char === separator) {
+      pushField();
+    } else if (!quoted && (char === "\n" || char === "\r")) {
+      pushField();
+      rows.push(row);
+      row = [];
+      if (char === "\r" && source[i + 1] === "\n") i++;
+      if (rows.length >= rowLimit) {
+        truncated ||= i + 1 < end;
+        break;
+      }
+    } else {
+      field += char;
+    }
+  }
+  if (row.length || field) {
+    pushField();
+    rows.push(row);
+  }
+  if (!rows.length) return <p className="muted">表格为空</p>;
+  const width = Math.max(...rows.map((cells) => cells.length));
+  const cells = (values) =>
+    Array.from({ length: width }, (_, index) => values[index] ?? "");
+  return (
+    <div className="artifact-table-wrap">
+      <table aria-label={label} data-i18n-skip="">
+        <thead>
+          <tr>
+            {cells(rows[0]).map((name, index) => (
+              <th key={index} scope="col">
+                {name}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.slice(1).map((values, index) => (
+            <tr key={index}>
+              {cells(values).map((value, column) => (
+                <td key={column}>{value}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {truncated ? (
+        <p className="muted">
+          预览最多显示 100 行、30 列，可下载查看完整数据。
+        </p>
+      ) : null}
+    </div>
   );
 }
